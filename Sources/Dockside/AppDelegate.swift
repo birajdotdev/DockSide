@@ -17,6 +17,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if CommandLine.arguments.contains("--enable-login"), SMAppService.mainApp.status != .enabled {
             try? SMAppService.mainApp.register()
         }
+        UserDockSetting.capture()
+        quitOnSignals()
         buildMenu()
         // Accessibility is required to read and resize windows and to see clicks.
         let options = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
@@ -32,8 +34,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        // Leave the Dock showing, as macOS would without Dockside.
-        CoreDock.autoHide = false
+        // Leave the Dock as the user had it before Dockside.
+        UserDockSetting.restore(forget: true)
+    }
+
+    /// `kill`, logout scripts and the like send signals rather than a quit
+    /// event; route them through a normal quit so the Dock setting is restored.
+    private var signalSources: [DispatchSourceSignal] = []
+
+    private func quitOnSignals() {
+        for sig in [SIGTERM, SIGINT, SIGHUP] {
+            signal(sig, SIG_IGN)
+            let source = DispatchSource.makeSignalSource(signal: sig, queue: .main)
+            source.setEventHandler { NSApp.terminate(nil) }
+            source.resume()
+            signalSources.append(source)
+        }
     }
 
     private func startEngine() {

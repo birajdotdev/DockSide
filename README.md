@@ -21,10 +21,19 @@ the Dock is hidden *before* that moment wherever there's an earlier signal: an
 app starting to launch, a mouse-down on a Dock icon, the Fill shortcut
 (fn+Control+F). Otherwise a filled window is stretched first and the Dock hidden
 second. Reopening a hidden or minimized app with Cmd-Tab or Spotlight gives no
-early signal, so those windows still stretch once (~35 ms after appearing).
+early signal, so those windows are stretched the moment they're reported
+(during their fade-in) rather than after a settle delay.
 
 The Dock is toggled with the private `CoreDockSetAutoHideEnabled` (~1 ms; the
 AppleScript route took 3–290 ms).
+
+## Your Dock setting
+
+Dockside drives "Automatically hide and show the Dock" while it runs. It saves
+your own setting at launch and puts it back when it quits, is turned off, or is
+killed with SIGTERM; after a crash, the next launch still restores the saved
+value. If the Dock ever stops responding to the setting (System Settings'
+switch does nothing either), `killall Dock` fixes it.
 
 ## Debugging
 
