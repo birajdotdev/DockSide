@@ -14,5 +14,10 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
             ]
         ),
+        .testTarget(
+            name: "DocksideTests",
+            dependencies: ["Dockside"],
+            path: "Tests/DocksideTests"
+        ),
     ]
 )

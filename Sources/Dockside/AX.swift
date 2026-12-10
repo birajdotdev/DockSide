@@ -61,6 +61,7 @@ extension AXUIElement {
         string(kAXRoleAttribute) == kAXWindowRole && string(kAXSubroleAttribute) == kAXStandardWindowSubrole
     }
     var isMinimized: Bool { bool(kAXMinimizedAttribute) }
+    var isMain: Bool { bool(kAXMainAttribute) }
     var isFullScreen: Bool { bool("AXFullScreen") }
 
     var windows: [AXUIElement] { elements(kAXWindowsAttribute) }

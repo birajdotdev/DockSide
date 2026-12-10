@@ -19,8 +19,13 @@ final class Engine {
     private let tol: CGFloat = 14            // slack around edges
     private let settle: TimeInterval = 0.06  // coalesce bursts of events
     private let dragRate: TimeInterval = 0.10
-    private let launchHold: TimeInterval = 10
+    private let launchHold: TimeInterval = 10      // app known to open filled
+    private let unknownHold: TimeInterval = 3.5    // app not seen yet (covers cold Electron starts)
     private let reopenHold: TimeInterval = 1.0
+    private let userActionWindow: TimeInterval = 1.0  // a launch this soon after a click/key is the user's
+    private let startupGrace: TimeInterval = 10    // login items launching alongside Dockside
+    private let settleCheck: TimeInterval = 0.15   // launch window frame must hold still this long
+    private let filledLinger: TimeInterval = 0.3   // keep the Dock away while a filled window stretches
     private let dockMargin: CGFloat = 6      // macOS's gap above the Dock
 
     // AX calls wait for the target app to answer; the default limit is ~6 s.
@@ -33,7 +38,7 @@ final class Engine {
             if enabled {
                 schedule()
             } else {
-                endHold()
+                endAllHolds()
                 UserDockSetting.restore(forget: false)
                 hidden = UserDockSetting.autoHide
                 lastToggle = Date()
@@ -45,11 +50,12 @@ final class Engine {
     private(set) var hidden: Bool
     private var lastToggle = Date.distantPast
     private var dockTop: CGFloat?
-    private var fillApps: Set<String>
-    private var holdUntil: Date?
+    private var scores: AppScores
+    private var holds = LaunchHolds()
     private var holdTimer: Timer?
-    private var launchingPID: pid_t?
-    private var launchingID: String?
+    private var classifying: Set<String> = []        // apps whose launch window is being settled
+    private var heldWindows: [AXUIElement] = []      // windows that opened while the Dock was held away
+    private var startedAt = Date()
     private var pending: DispatchWorkItem?
     private var lastDragCheck = Date.distantPast
     private var dockItems: [DockItem] = []
@@ -69,12 +75,21 @@ final class Engine {
         hidden = CoreDock.autoHide
         let d = UserDefaults.standard
         dockTop = d.object(forKey: "dockTop") as? CGFloat
-        fillApps = Set(d.stringArray(forKey: "fillApps") ?? [])
+        if let saved = d.dictionary(forKey: "appScores") as? [String: Int] {
+            scores = AppScores(saved)
+        } else {
+            // Earlier versions kept a plain list of apps seen filled.
+            let learned = d.stringArray(forKey: "fillApps") ?? []
+            scores = AppScores(Dictionary(uniqueKeysWithValues: learned.map { ($0, AppScores.range.upperBound) }))
+            d.set(scores.values, forKey: "appScores")
+            d.removeObject(forKey: "fillApps")
+        }
     }
 
     // MARK: - Start / stop
 
     func start() {
+        startedAt = Date()
         AXUIElementSetMessagingTimeout(AXUIElementCreateSystemWide(), axTimeout)   // global for all elements
         updateKeyTapState()
         measureDock()
@@ -91,12 +106,12 @@ final class Engine {
             self?.updateKeyTapState(); self?.measureDock(); self?.scheduleRefresh(); self?.schedule()
         }
         evaluate()
-        Trace.log("started hidden=\(hidden) dockTop=\(dockTop.map { "\($0)" } ?? "nil") learned=\(fillApps.sorted())")
+        Trace.log("started hidden=\(hidden) dockTop=\(dockTop.map { "\($0)" } ?? "nil") scores=\(scores.values.sorted { $0.key < $1.key })")
     }
 
     func forgetLearnedApps() {
-        fillApps.removeAll()
-        UserDefaults.standard.set([], forKey: "fillApps")
+        scores.removeAll()
+        UserDefaults.standard.set(scores.values, forKey: "appScores")
     }
 
     // MARK: - Dock state
@@ -150,17 +165,14 @@ final class Engine {
 
     // MARK: - Learned apps
 
-    private func remember(_ pid: pid_t, filled: Bool) {
-        guard let id = NSRunningApplication(processIdentifier: pid)?.bundleIdentifier else { return }
-        guard fillApps.contains(id) != filled else { return }
-        if filled { fillApps.insert(id) } else { fillApps.remove(id) }
-        UserDefaults.standard.set(Array(fillApps), forKey: "fillApps")
-        Trace.log("\(filled ? "learned" : "forgot") \(id)")
+    private func learn(_ pid: pid_t, _ c: LaunchWindowClass) {
+        guard let id = bundleID(pid), scores.observe(id, c) else { return }
+        UserDefaults.standard.set(scores.values, forKey: "appScores")
+        Trace.log("score \(id) = \(scores.score(id)) (\(c))")
     }
 
-    private func isLearned(_ app: NSRunningApplication?) -> Bool {
-        guard let id = app?.bundleIdentifier else { return false }
-        return fillApps.contains(id)
+    private func bundleID(_ pid: pid_t) -> String? {
+        NSRunningApplication(processIdentifier: pid)?.bundleIdentifier
     }
 
     // MARK: - Decide and act
@@ -211,7 +223,7 @@ final class Engine {
         DispatchQueue.main.asyncAfter(deadline: .now() + settle, execute: item)
     }
 
-    private var holding: Bool { holdUntil.map { Date() < $0 } ?? false }
+    private var holding: Bool { holds.active(at: Date()) }
 
     func evaluate() {
         guard enabled, let geo = ScreenGeometry.primary else { return }
@@ -222,8 +234,10 @@ final class Engine {
         let dragging = CGEventSource.buttonState(.combinedSessionState, button: .left)
 
         let windows = onScreenWindows(geo)
-        if holding, let w = windows.first(where: { isLaunching($0.pid) }), let ax = axWindow(for: w) {
-            launchedWindowAppeared(ax.element)
+        if holding {
+            for w in windows where isLaunching(w.pid) {
+                if let ax = axWindow(for: w) { launchWindowAppeared(ax.element) }
+            }
         }
 
         var needSpace = false
@@ -237,7 +251,7 @@ final class Engine {
             let fullHeight = f.minY - geo.menuBottom <= tol && f.maxY >= geo.height - 2
             guard f.minY < dockTop, filled || reaches || fullHeight else { continue }
             needSpace = true
-            if filled || fullHeight { remember(w.pid, filled: true) }
+            if filled || fullHeight { learn(w.pid, .filled) }
             if filled && !dragging { toStretch.append(ax.element) }
         }
 
@@ -257,23 +271,44 @@ final class Engine {
 
     // MARK: - Early hide (before macOS places a window)
 
-    private func preHide(pid: pid_t?, bundleID: String?, for seconds: TimeInterval, _ why: String) {
+    /// Hide the Dock now and keep it away while `id` opens its window. Holds
+    /// are per app; the Dock stays hidden while any is running.
+    private func preHide(_ id: String, pid: pid_t?, for seconds: TimeInterval,
+                         _ kind: LaunchHolds.Kind, _ why: String) {
         guard enabled else { return }
-        holdUntil = Date().addingTimeInterval(seconds)
-        launchingPID = pid
-        launchingID = bundleID
-        Trace.log("preHide \(bundleID ?? "?") \(seconds)s \(why)")
+        holds.add(id, pid: pid, until: Date().addingTimeInterval(seconds), kind: kind)
+        Trace.log("preHide \(id) \(seconds)s \(why)")
         setHidden(true)
+        rearmHoldTimer()
+    }
+
+    private func rearmHoldTimer() {
         holdTimer?.invalidate()
-        holdTimer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
-            self?.holdUntil = nil
-            self?.evaluate()
+        guard let next = holds.nextDeadline else { return }
+        holdTimer = Timer.scheduledTimer(withTimeInterval: max(0, next.timeIntervalSinceNow), repeats: false) {
+            [weak self] _ in
+            guard let self else { return }
+            let done = self.holds.expire(at: Date())
+            if !done.isEmpty { Trace.log("hold ran out: \(done)") }
+            self.holdsChanged()
         }
     }
 
-    private func endHold() {
-        holdUntil = nil
-        holdTimer?.invalidate()
+    private func endHold(_ id: String) {
+        guard holds.contains(id) else { return }
+        holds.end(id)
+        holdsChanged()
+    }
+
+    private func endAllHolds() {
+        holds.endAll()
+        holdsChanged()
+    }
+
+    private func holdsChanged() {
+        rearmHoldTimer()
+        if !holding { releaseHeldWindows() }
+        schedule()
     }
 
     private func hasVisibleWindow(_ app: NSRunningApplication) -> Bool {
@@ -283,28 +318,110 @@ final class Engine {
     }
 
     private func isLaunching(_ pid: pid_t) -> Bool {
-        if let launchingPID { return pid == launchingPID }
-        return launchingID != nil && NSRunningApplication(processIdentifier: pid)?.bundleIdentifier == launchingID
+        bundleID(pid).map(holds.contains) ?? false
     }
 
-    /// A launching/reopened app's first window ends the hold. (Seen either as
-    /// a window-created event or, if that was missed while the app was still
-    /// starting, on the next check.) While the Dock was hidden early, macOS may
-    /// have let a small window open inside the Dock's area: move it up to where
-    /// macOS would have put it, so the Dock can return.
-    private func launchedWindowAppeared(_ window: AXUIElement) {
-        guard holding, isLaunching(window.pid), window.isStandardWindow else { return }
-        endHold()
-        if let geo = ScreenGeometry.primary, let dockTop, var f = window.frame,
-           geo.bounds.contains(CGPoint(x: f.midX, y: f.minY + 1)), f.minY - geo.menuBottom > tol {
-            if f.maxY > dockTop && f.minY < dockTop && f.height <= dockTop - geo.menuBottom {
-                f.origin.y = dockTop - f.height
-                window.setPosition(f.origin)
-                Trace.log("moved small window up to \(Int(f.maxY))")
+    /// Whether a launch that's starting should hide the Dock early. Apps seen
+    /// filled always do. Unknown apps only when the user just started them (a
+    /// click or key press, which covers the Dock, Spotlight, Raycast and
+    /// Terminal), so login items, helpers and scripted launches don't flash
+    /// the Dock. Apps declared menu-bar-only or background-only never do.
+    private func launchHoldDuration(_ app: NSRunningApplication) -> TimeInterval? {
+        guard let id = app.bundleIdentifier, app.processIdentifier != ownPID,
+              !Self.isBackgroundOnly(app.bundleURL) else { return nil }
+        if scores.isKnownFilled(id) { return launchHold }
+        guard scores.hidesLaunch(id), Date().timeIntervalSince(startedAt) > startupGrace,
+              Self.secondsSinceUserAction() < userActionWindow else { return nil }
+        return unknownHold
+    }
+
+    private static func secondsSinceUserAction() -> TimeInterval {
+        let types: [CGEventType] = [.leftMouseDown, .rightMouseDown, .keyDown]
+        return types.map { CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: $0) }.min()
+            ?? .infinity
+    }
+
+    /// LSUIElement / LSBackgroundOnly in the app's Info.plist. Read from the
+    /// bundle because activationPolicy isn't settled yet when a launch starts.
+    private static func isBackgroundOnly(_ url: URL?) -> Bool {
+        guard let info = url.flatMap({ Bundle(url: $0)?.infoDictionary }) else { return false }
+        func flag(_ key: String) -> Bool {
+            switch info[key] {
+            case let b as Bool: return b
+            case let n as NSNumber: return n.boolValue
+            case let s as String: return s == "1" || s.lowercased() == "true" || s.lowercased() == "yes"
+            default: return false
             }
-            remember(window.pid, filled: false)
         }
-        schedule()
+        return flag("LSUIElement") || flag("LSBackgroundOnly")
+    }
+
+    /// A window of an app with a hold appeared (window-created event, or a
+    /// later check if that was missed while the app was starting). Once its
+    /// frame holds still, classify it: that ends the app's hold and updates
+    /// its score. Non-standard windows (most splash screens) are ignored and
+    /// leave the hold running; a stray login window that gets through costs a
+    /// known app only one point.
+    private func launchWindowAppeared(_ window: AXUIElement) {
+        guard holding, let id = bundleID(window.pid), holds.contains(id), !classifying.contains(id),
+              window.isStandardWindow, !window.isFullScreen, let first = window.frame else { return }
+        classifying.insert(id)
+        settle(window, id, last: first, tries: 0)
+    }
+
+    private func settle(_ window: AXUIElement, _ id: String, last: CGRect, tries: Int) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + settleCheck) { [weak self] in
+            guard let self else { return }
+            guard self.holds.contains(id), let f = window.frame else { self.classifying.remove(id); return }
+            let still = abs(f.minX - last.minX) + abs(f.minY - last.minY)
+                + abs(f.width - last.width) + abs(f.height - last.height) < 2
+            if !still && tries < 6 { return self.settle(window, id, last: f, tries: tries + 1) }
+            self.classifying.remove(id)
+            self.classify(window, id, f)
+        }
+    }
+
+    private func classify(_ window: AXUIElement, _ id: String, _ f: CGRect) {
+        guard let geo = ScreenGeometry.primary, let dockTop,
+              geo.bounds.contains(CGPoint(x: f.midX, y: f.minY + 1)) else { return endHold(id) }
+        // The app's main window, or its only one; otherwise wait for that.
+        let siblings = AXUIElement.app(window.pid).windows.filter { $0.isStandardWindow && !$0.isMinimized }
+        guard window.isMain || siblings.count <= 1 else { return }
+        let g = LaunchGeometry(menuBottom: geo.menuBottom, dockTop: dockTop, screenHeight: geo.height, tol: tol)
+        guard let c = classifyLaunchWindow(f, g) else { return }
+        Trace.log("launch window \(id) \(c) \(Int(f.minY))..\(Int(f.maxY))")
+        learn(window.pid, c)
+        switch c {
+        case .filled:
+            holds.shorten(id, to: Date().addingTimeInterval(filledLinger))
+            rearmHoldTimer()
+        case .small:
+            moveAboveDock(window)
+            endHold(id)
+        case .ambiguous:
+            endHold(id)
+        }
+    }
+
+    /// While the Dock was hidden early, macOS may have let a window open
+    /// inside the Dock's area: move it up to where macOS would have put it, so
+    /// the Dock can return. Top-aligned windows and windows anchored to the
+    /// bottom edge (tiles) are left alone.
+    private func moveAboveDock(_ window: AXUIElement) {
+        guard let geo = ScreenGeometry.primary, let dockTop, var f = window.frame,
+              geo.bounds.contains(CGPoint(x: f.midX, y: f.minY + 1)),
+              f.minY - geo.menuBottom > tol, f.maxY < geo.height - 2,
+              f.maxY > dockTop, f.minY < dockTop, f.height <= dockTop - geo.menuBottom else { return }
+        f.origin.y = dockTop - f.height
+        window.setPosition(f.origin)
+        Trace.log("moved window of pid \(window.pid) up to \(Int(f.maxY))")
+    }
+
+    /// Any app's windows that opened during a hold, once the last hold is over.
+    private func releaseHeldWindows() {
+        let windows = heldWindows
+        heldWindows.removeAll()
+        for w in windows where w.isStandardWindow && !w.isMinimized { moveAboveDock(w) }
     }
 
     // MARK: - Events
@@ -317,9 +434,9 @@ final class Engine {
             }
         }
         on(NSWorkspace.willLaunchApplicationNotification) { [weak self] app in
-            guard let self, let app, self.isLearned(app) else { return }
-            self.preHide(pid: app.processIdentifier, bundleID: app.bundleIdentifier,
-                         for: self.launchHold, "launching")
+            guard let self, let app, let id = app.bundleIdentifier,
+                  let seconds = self.launchHoldDuration(app) else { return }
+            self.preHide(id, pid: app.processIdentifier, for: seconds, .launch, "launching")
         }
         on(NSWorkspace.didLaunchApplicationNotification) { [weak self] app in
             guard let self, let app else { return }
@@ -331,11 +448,24 @@ final class Engine {
                     if self?.holding == true { self?.evaluate() }
                 }
             }
+            // Opened in the background (open -g) or not a windowed app after
+            // all: nothing is coming to the front, so stop holding the Dock.
+            // An app that's merely slow to show its window (Electron) is
+            // active by now and keeps its hold.
+            if let id = app.bundleIdentifier, self.holds.contains(id) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+                    guard let self, self.holds.contains(id) else { return }
+                    if app.activationPolicy != .regular || (!app.isActive && !self.hasVisibleWindow(app)) {
+                        Trace.log("hold ended: \(id) launched in the background")
+                        self.endHold(id)
+                    }
+                }
+            }
         }
         on(NSWorkspace.didTerminateApplicationNotification) { [weak self] app in
             guard let self, let app else { return }
             self.observers.forget(app.processIdentifier)
-            if self.holding && app.processIdentifier == self.launchingPID { self.endHold() }
+            if let id = app.bundleIdentifier { self.endHold(id) }
             self.scheduleRefresh(); self.schedule()
         }
         // Activation (Cmd-Tab, Spotlight…) is too late to hide the Dock ahead of
@@ -350,7 +480,8 @@ final class Engine {
         if Trace.enabled { Trace.log("ax \(name) pid \(pid)") }
         switch name {
         case kAXWindowCreatedNotification:
-            launchedWindowAppeared(element)
+            if holding { heldWindows.append(element) }
+            launchWindowAppeared(element)
             stretchNow([element])
             schedule()
             // New windows fade in; the first check can land mid-animation.
@@ -380,7 +511,7 @@ final class Engine {
             guard let f = w.frame, geo.bounds.contains(CGPoint(x: f.midX, y: f.minY + 1)),
                   f.minY - geo.menuBottom <= tol, abs(f.maxY - dockTop) <= tol else { continue }
             w.setSize(CGSize(width: f.width, height: geo.height - f.minY))
-            remember(w.pid, filled: true)
+            learn(w.pid, .filled)
             stretched = true
             Trace.log("stretch now pid \(w.pid) \(Int(f.maxY)) -> \(Int(geo.height))")
         }
@@ -529,9 +660,11 @@ final class Engine {
     // MARK: - Dock clicks
 
     /// macOS clamps a window to stop above a visible Dock at the moment it
-    /// reappears (unhide, unminimize, reopen). Hide the Dock on mouse-down over
-    /// the icon of a learned app with no window showing; the Dock stays up while
-    /// the pointer is over it, and the window comes back at full height.
+    /// appears or reappears (launch, unhide, unminimize, reopen). Hide the Dock
+    /// on mouse-down over the icon; the Dock stays up while the pointer is
+    /// over it, and the window comes back at full height. Launches are hidden
+    /// for any app not known to open small; reopening a running app only for
+    /// apps known to open filled, since many open no window on reopen.
     /// Icon positions are cached: asking the Dock during the click blocks until
     /// it has already handled the click.
     private struct DockItem {
@@ -542,16 +675,16 @@ final class Engine {
 
     private func dockClick(_ pt: CGPoint) {
         guard let item = dockItems.first(where: { $0.x.contains(pt.x) }) else { return }
-        if let pid = item.minimizedOwner {
-            preHide(pid: pid, bundleID: NSRunningApplication(processIdentifier: pid)?.bundleIdentifier,
-                    for: reopenHold, "dock click unminimize")
-        } else if let id = item.bundleID, fillApps.contains(id) {
+        if let pid = item.minimizedOwner, let id = item.bundleID {
+            preHide(id, pid: pid, for: reopenHold, .reopen, "dock click unminimize")
+        } else if let id = item.bundleID {
             if let app = NSRunningApplication.runningApplications(withBundleIdentifier: id).first {
-                if !hasVisibleWindow(app) {
-                    preHide(pid: app.processIdentifier, bundleID: id, for: reopenHold, "dock click reopen")
+                if scores.isKnownFilled(id), !hasVisibleWindow(app) {
+                    preHide(id, pid: app.processIdentifier, for: reopenHold, .reopen, "dock click reopen")
                 }
-            } else {
-                preHide(pid: nil, bundleID: id, for: launchHold, "dock click launch")
+            } else if scores.hidesLaunch(id) {
+                preHide(id, pid: nil, for: scores.isKnownFilled(id) ? launchHold : unknownHold,
+                        .launch, "dock click launch")
             }
         }
     }
@@ -575,9 +708,9 @@ final class Engine {
                 items.append(DockItem(x: range, bundleID: url.flatMap { Bundle(url: $0)?.bundleIdentifier },
                                       minimizedOwner: nil))
             case "AXMinimizedWindowDockItem":
-                // Only worth acting on if it's a filled window of a learned app.
+                // Only worth acting on if it's a filled window of an app known to fill.
                 let title = el.string(kAXTitleAttribute)
-                for id in fillApps {
+                for id in scores.values.keys where scores.isKnownFilled(id) {
                     for app in NSRunningApplication.runningApplications(withBundleIdentifier: id) {
                         let match = AXUIElement.app(app.processIdentifier).windows.contains { w in
                             w.isMinimized && w.string(kAXTitleAttribute) == title
