@@ -50,8 +50,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func buildMenu() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        statusItem.button?.image = NSImage(systemSymbolName: "dock.rectangle",
-                                           accessibilityDescription: "Dockside")
+        if let iconURL = Bundle.main.url(forResource: "DocksideMark", withExtension: "png"),
+           let icon = NSImage(contentsOf: iconURL) {
+            // The PNG is rendered at 2x for crispness; its logical menu bar size is 18 pt.
+            icon.size = NSSize(width: 18, height: 18)
+            icon.isTemplate = true
+            statusItem.button?.image = icon
+        } else {
+            statusItem.button?.image = NSImage(systemSymbolName: "dock.rectangle",
+                                               accessibilityDescription: "Dockside")
+        }
+        statusItem.button?.image?.accessibilityDescription = "Dockside"
         let menu = NSMenu()
 
         permissionItem = NSMenuItem(title: "Grant Accessibility Access…",

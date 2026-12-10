@@ -13,6 +13,10 @@ rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BIN" "$APP/Contents/MacOS/Dockside"
 cp Resources/Info.plist "$APP/Contents/Info.plist"
+ICONSET="$APP/Contents/Resources/Dockside.iconset"
+swift scripts/render-icons.swift Resources "$APP/Contents/Resources" "$ICONSET"
+iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/Dockside.icns"
+rm -rf "$ICONSET"
 
 # Signs with the self-signed "Dockside Dev" identity if present, else ad hoc.
 # macOS ties the Accessibility permission to the signature, so
