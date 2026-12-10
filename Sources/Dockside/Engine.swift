@@ -6,7 +6,8 @@ import os
 ///
 /// The Dock stays visible until a window needs its space (filled, maximized or
 /// dragged over it) and comes back when none does. Everything runs on the main
-/// thread, driven by events — no polling.
+/// thread, driven by events, plus a slow re-check while the Dock is hidden for
+/// windows that leave without an event (see `startSafetyNet`).
 ///
 /// The hard part is avoiding a second jump. macOS fits a window to stop above a
 /// visible Dock at the moment the window appears, before anyone else hears about
@@ -61,6 +62,7 @@ final class Engine {
     private var dockItems: [DockItem] = []
     private var refreshPending: DispatchWorkItem?
     private var fillTimer: Timer?
+    private var safetyTimer: Timer?
 
     private let observers = AppObservers()
     private var mouseTap: CFMachPort?
@@ -101,6 +103,7 @@ final class Engine {
         subscribeWorkspace()
         startMouseTap()
         startKeyTap()
+        startSafetyNet()
         NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification,
                                                object: nil, queue: .main) { [weak self] _ in
             self?.updateKeyTapState(); self?.measureDock(); self?.scheduleRefresh(); self?.schedule()
@@ -518,6 +521,21 @@ final class Engine {
         if stretched { setHidden(true) }
     }
 
+    /// Some windows leave with no event at all: Electron apps that keep
+    /// running in the menu bar (Docker Desktop) hide their window on close
+    /// rather than destroying it, and the app is neither hidden nor
+    /// deactivated. While the Dock is hidden, look again now and then so it
+    /// can't stay hidden for a window that's gone. Nothing runs while it shows.
+    private func startSafetyNet() {
+        let timer = Timer(timeInterval: 1.5, repeats: true) { [weak self] _ in
+            guard let self, self.enabled, self.hidden, !self.holding else { return }
+            self.evaluate()
+        }
+        timer.tolerance = 0.5
+        RunLoop.main.add(timer, forMode: .common)
+        safetyTimer = timer
+    }
+
     // MARK: - Mouse and keyboard
 
     // Input is watched by two taps so that Dockside can never hold up the
@@ -560,6 +578,9 @@ final class Engine {
             }
         case .leftMouseUp:
             schedule()
+            // A click that closes a window (the red button) lands while the
+            // window is still on screen, fading out or waiting on its app.
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.schedule() }
         default:
             break
         }
