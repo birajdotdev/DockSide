@@ -283,6 +283,38 @@ final class Engine {
         Trace.log("preHide \(id) \(seconds)s \(why)")
         setHidden(true)
         rearmHoldTimer()
+        if kind == .launch, let pid {
+            for delay in [1.0, 2.5] {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.endHoldIfBackground(id, pid: pid)
+                }
+            }
+        }
+    }
+
+    /// A launch that isn't coming to the front won't show a window: opened in
+    /// the background (open -g), turned into a menu-bar app, or relaunched
+    /// out of sight (Docker Desktop restarts its UI process when its window is
+    /// closed). Don't keep the Dock away for it. An app that's merely slow to
+    /// show its window (a cold Electron start) is active by now and keeps its
+    /// hold. Checked from the hold itself: didLaunch isn't posted for every
+    /// launch that willLaunch is.
+    private func endHoldIfBackground(_ id: String, pid: pid_t) {
+        guard holds.contains(id) else { return }
+        let reason: String
+        if let app = NSRunningApplication(processIdentifier: pid), !app.isTerminated {
+            if app.activationPolicy != .regular {
+                reason = "not a windowed app"
+            } else if !app.isActive && !hasVisibleWindow(app) {
+                reason = "launched in the background"
+            } else {
+                return
+            }
+        } else {
+            reason = "process gone"
+        }
+        Trace.log("hold ended: \(id) \(reason)")
+        endHold(id)
     }
 
     private func rearmHoldTimer() {
@@ -449,19 +481,6 @@ final class Engine {
             for delay in [0.5, 1.0, 2.0, 4.0] {
                 DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
                     if self?.holding == true { self?.evaluate() }
-                }
-            }
-            // Opened in the background (open -g) or not a windowed app after
-            // all: nothing is coming to the front, so stop holding the Dock.
-            // An app that's merely slow to show its window (Electron) is
-            // active by now and keeps its hold.
-            if let id = app.bundleIdentifier, self.holds.contains(id) {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
-                    guard let self, self.holds.contains(id) else { return }
-                    if app.activationPolicy != .regular || (!app.isActive && !self.hasVisibleWindow(app)) {
-                        Trace.log("hold ended: \(id) launched in the background")
-                        self.endHold(id)
-                    }
                 }
             }
         }
